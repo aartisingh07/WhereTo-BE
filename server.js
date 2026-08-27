@@ -80,6 +80,10 @@ app.use('/api/chats', chatRoutes);
 app.use('/api/memories', memoryRoutes);
 
 // Health check
+app.get('/', (req, res) => {
+  res.json({ status: 'ok', message: 'Where To? API is running 🚀' });
+});
+
 app.get('/api/health', (req, res) => {
   res.json({ status: 'ok', message: 'Where To? API is running 🚀' });
 });
