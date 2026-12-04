@@ -202,6 +202,15 @@ const getMe = async (req, res, next) => {
       username: user.username,
       name: user.name || '',
       bio: user.bio || '',
+      location: user.location || '',
+      isLocationPublic: user.isLocationPublic !== false,
+      socialLinks: user.socialLinks || {
+        instagram: '',
+        github: '',
+        linkedin: '',
+        twitter: '',
+        website: '',
+      },
       lastUsernameChange: user.lastUsernameChange || null,
       email: user.email,
       avatar: user.avatar,
@@ -433,7 +442,7 @@ const updateProfile = async (req, res, next) => {
       return res.status(404).json({ message: 'User not found' });
     }
 
-    const { name, username, bio } = req.body;
+    const { name, username, bio, location, isLocationPublic, socialLinks } = req.body;
 
     // Check username change constraints
     if (username && username.trim() !== user.username) {
@@ -492,6 +501,36 @@ const updateProfile = async (req, res, next) => {
       user.bio = bio.trim();
     }
 
+    // Update location & privacy
+    if (location !== undefined) {
+      user.location = String(location).trim().slice(0, 100);
+    }
+    if (isLocationPublic !== undefined) {
+      user.isLocationPublic = isLocationPublic === true || isLocationPublic === 'true';
+    }
+
+    // Update social links (may arrive as JSON string via FormData or object)
+    if (socialLinks !== undefined) {
+      let parsedLinks = socialLinks;
+      if (typeof socialLinks === 'string') {
+        try {
+          parsedLinks = JSON.parse(socialLinks);
+        } catch {
+          parsedLinks = null;
+        }
+      }
+      if (parsedLinks && typeof parsedLinks === 'object') {
+        const cleanLink = (val) => (typeof val === 'string' ? val.trim().slice(0, 200) : '');
+        user.socialLinks = {
+          instagram: cleanLink(parsedLinks.instagram),
+          github: cleanLink(parsedLinks.github),
+          linkedin: cleanLink(parsedLinks.linkedin),
+          twitter: cleanLink(parsedLinks.twitter),
+          website: cleanLink(parsedLinks.website),
+        };
+      }
+    }
+
     // Update avatar if file is uploaded
     if (req.file) {
       const result = await uploadToCloudinary(req.file.buffer);
@@ -505,9 +544,19 @@ const updateProfile = async (req, res, next) => {
       username: user.username,
       name: user.name || '',
       bio: user.bio || '',
+      location: user.location || '',
+      isLocationPublic: user.isLocationPublic !== false,
+      socialLinks: user.socialLinks || {
+        instagram: '',
+        github: '',
+        linkedin: '',
+        twitter: '',
+        website: '',
+      },
       email: user.email,
       avatar: user.avatar,
       lastUsernameChange: user.lastUsernameChange || null,
+      createdAt: user.createdAt,
       message: 'Profile updated successfully'
     });
   } catch (error) {

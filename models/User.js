@@ -24,6 +24,23 @@ const userSchema = new mongoose.Schema({
     trim: true,
     default: '',
   },
+  location: {
+    type: String,
+    trim: true,
+    maxlength: 100,
+    default: '',
+  },
+  isLocationPublic: {
+    type: Boolean,
+    default: true,
+  },
+  socialLinks: {
+    instagram: { type: String, trim: true, maxlength: 200, default: '' },
+    github: { type: String, trim: true, maxlength: 200, default: '' },
+    linkedin: { type: String, trim: true, maxlength: 200, default: '' },
+    twitter: { type: String, trim: true, maxlength: 200, default: '' },
+    website: { type: String, trim: true, maxlength: 200, default: '' },
+  },
   email: {
     type: String,
     required: [true, 'Email is required'],

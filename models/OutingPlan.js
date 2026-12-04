@@ -4,26 +4,32 @@ const outingPlanSchema = new mongoose.Schema({
   roomId: {
     type: mongoose.Schema.Types.ObjectId,
     ref: 'Room',
-    required: true,
+    default: null,
   },
   roomName: {
     type: String,
-    required: true,
+    default: '',
   },
   placeName: {
     type: String,
     required: true,
+    trim: true,
   },
   address: {
     type: String,
     default: '',
   },
-  lat: { type: Number, required: true },
-  lng: { type: Number, required: true },
+  lat: { type: Number, default: null },
+  lng: { type: Number, default: null },
   mapsLink: { type: String, default: '' },
+  notes: { type: String, trim: true, maxlength: 300, default: '' },
   dateTime: {
     type: Date,
     required: true,
+  },
+  remindAt: {
+    type: Date,
+    default: null,
   },
   creator: {
     type: mongoose.Schema.Types.ObjectId,

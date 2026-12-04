@@ -13,8 +13,32 @@ const directMessageSchema = new mongoose.Schema({
   },
   content: {
     type: String,
-    required: true,
+    default: '',
     maxlength: 1000,
+  },
+  location: {
+    name: { type: String, trim: true, maxlength: 200, default: '' },
+    address: { type: String, trim: true, maxlength: 300, default: '' },
+    lat: { type: Number, default: null },
+    lng: { type: Number, default: null },
+    mapsUrl: { type: String, trim: true, maxlength: 500, default: '' },
+  },
+  sharedPlan: {
+    planId: { type: mongoose.Schema.Types.ObjectId, ref: 'OutingPlan', default: null },
+    placeName: { type: String, trim: true, maxlength: 200, default: '' },
+    address: { type: String, trim: true, maxlength: 300, default: '' },
+    lat: { type: Number, default: null },
+    lng: { type: Number, default: null },
+    mapsUrl: { type: String, trim: true, maxlength: 500, default: '' },
+    dateTime: { type: Date, default: null },
+    remindAt: { type: Date, default: null },
+    notes: { type: String, trim: true, maxlength: 300, default: '' },
+    taggedUsers: [
+      {
+        _id: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
+        username: { type: String, default: '' },
+      },
+    ],
   },
   isRead: {
     type: Boolean,

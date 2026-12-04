@@ -9,6 +9,7 @@ const Message = require('../models/Message');
 const Memory = require('../models/Memory');
 const DirectMessage = require('../models/DirectMessage');
 const ChatRequest = require('../models/ChatRequest');
+const HangoutPost = require('../models/HangoutPost');
 const sendEmail = require('../utils/sendEmail');
 
 cloudinary.config({
@@ -187,12 +188,81 @@ const deleteAccount = async (req, res, next) => {
       : { sender: userId };
     await Message.deleteMany(messageFilter);
 
-    // 3. Delete outing plans created by user or tied to deleted hosted rooms, and pull from others
-    const planFilter = hostedRoomIds.length > 0
-      ? { $or: [{ creator: userId }, { roomId: { $in: hostedRoomIds } }] }
-      : { creator: userId };
-    await OutingPlan.deleteMany(planFilter);
-    await OutingPlan.updateMany({ members: userId }, { $pull: { members: userId } });
+    const io = req.app.get('io');
+    const deletedUsername = req.user.username || 'A member';
+
+    // 3. Handle OutingPlans based on group size:
+    // - If plan has <= 2 total participants: delete the plan and notify remaining user
+    // - If plan has > 2 total participants: keep the plan, remove deleted user, and notify remaining members
+    const hostedRoomIdSet = new Set(hostedRoomIds.map((id) => id.toString()));
+    const userPlans = await OutingPlan.find({
+      $or: [{ creator: userId }, { members: userId }],
+    });
+
+    for (const plan of userPlans) {
+      const uniqueParticipants = Array.from(
+        new Set([
+          ...(plan.creator ? [plan.creator.toString()] : []),
+          ...(plan.members || []).map((m) => m.toString()),
+        ])
+      );
+      const remainingMemberIds = uniqueParticipants.filter((id) => id !== userId);
+
+      if (uniqueParticipants.length <= 2) {
+        await OutingPlan.findByIdAndDelete(plan._id);
+
+        if (remainingMemberIds.length > 0) {
+          const notifications = remainingMemberIds.map((memberId) => ({
+            user: memberId,
+            title: '🚨 Hangout Plan Removed',
+            message: `@${deletedUsername}'s account was deleted, so the hangout plan for "${plan.placeName}" has been cancelled.`,
+            type: 'info',
+          }));
+          const savedNotifs = await Notification.insertMany(notifications);
+          if (io) {
+            savedNotifs.forEach((notif) => {
+              io.emit(`notification-${notif.user.toString()}`, notif);
+            });
+            remainingMemberIds.forEach((uid) => {
+              io.emit(`outing-plan-updated-${uid}`);
+            });
+          }
+        }
+      } else {
+        // More than 2 participants: keep the plan, remove deleted user, reassign creator if needed
+        plan.members = remainingMemberIds;
+        if (plan.creator && plan.creator.toString() === userId) {
+          plan.creator = remainingMemberIds[0];
+        }
+        if (plan.roomId && hostedRoomIdSet.has(plan.roomId.toString())) {
+          plan.roomId = null;
+        }
+        await plan.save();
+
+        if (remainingMemberIds.length > 0) {
+          const notifications = remainingMemberIds.map((memberId) => ({
+            user: memberId,
+            title: '👤 Member Removed from Hangout Plan',
+            message: `@${deletedUsername}'s account was deleted, so they have been removed from the hangout plan for "${plan.placeName}".`,
+            type: 'info',
+          }));
+          const savedNotifs = await Notification.insertMany(notifications);
+          if (io) {
+            savedNotifs.forEach((notif) => {
+              io.emit(`notification-${notif.user.toString()}`, notif);
+            });
+            remainingMemberIds.forEach((uid) => {
+              io.emit(`outing-plan-updated-${uid}`);
+            });
+          }
+        }
+      }
+    }
+
+    // Also delete any remaining outing plans tied strictly to deleted hosted rooms where deleted user wasn't listed
+    if (hostedRoomIds.length > 0) {
+      await OutingPlan.deleteMany({ roomId: { $in: hostedRoomIds } });
+    }
 
     // 4. Delete user's saved places
     await SavedPlace.deleteMany({ user: userId });
@@ -215,12 +285,82 @@ const deleteAccount = async (req, res, next) => {
     await DirectMessage.deleteMany({ $or: [{ sender: userId }, { receiver: userId }] });
     await ChatRequest.deleteMany({ $or: [{ sender: userId }, { receiver: userId }] });
 
-    // 8. Delete all OTP records for the user's email
+    // 8. Handle HangoutPosts:
+    // - Author's own posts are deleted (and accepted users notified)
+    // - Posts where user was an accepter: remove user, reopen if filled, and notify author
+    const authoredPosts = await HangoutPost.find({ author: userId });
+    for (const post of authoredPosts) {
+      const accepterIds = Array.from(
+        new Set((post.acceptedBy || []).map((a) => a.user.toString()).filter((id) => id !== userId))
+      );
+      if (accepterIds.length > 0) {
+        const notifications = accepterIds.map((uid) => ({
+          user: uid,
+          title: '🚨 Hangout Post Removed',
+          message: `@${deletedUsername}'s account was deleted, so their hangout post "${post.title || post.place || 'Hangout'}" is no longer active.`,
+          type: 'info',
+        }));
+        const savedNotifs = await Notification.insertMany(notifications);
+        if (io) {
+          savedNotifs.forEach((notif) => {
+            io.emit(`notification-${notif.user.toString()}`, notif);
+          });
+        }
+      }
+      await post.deleteOne();
+      if (io) {
+        io.emit('hangout-deleted', { id: post._id.toString() });
+      }
+    }
+
+    const acceptedPosts = await HangoutPost.find({ 'acceptedBy.user': userId });
+    for (const post of acceptedPosts) {
+      post.acceptedBy = (post.acceptedBy || []).filter((a) => a.user.toString() !== userId);
+      if (post.groupType === 'duo') {
+        // Duo (2-person) hangout post loses its only partner; notify author and delete or reopen
+        const authorId = post.author.toString();
+        await post.deleteOne();
+        const notif = await Notification.create({
+          user: authorId,
+          title: '🚨 Hangout Plan Cancelled',
+          message: `@${deletedUsername}'s account was deleted, so the 2-person hangout "${post.title || post.place || 'Hangout'}" has been removed.`,
+          type: 'info',
+        });
+        if (io) {
+          io.emit(`notification-${authorId}`, notif);
+          io.emit('hangout-deleted', { id: post._id.toString() });
+        }
+      } else {
+        // Group (>2) hangout post: keep post, remove deleted user, reopen if below maxPeople, notify author
+        if (post.status === 'filled' && 1 + post.acceptedBy.length < post.maxPeople) {
+          post.status = 'open';
+        }
+        await post.save();
+        const authorId = post.author.toString();
+        const notif = await Notification.create({
+          user: authorId,
+          title: '👤 Member Removed from Hangout',
+          message: `@${deletedUsername}'s account was deleted and they were removed from your group hangout "${post.title || post.place || 'Hangout'}".`,
+          type: 'info',
+        });
+        if (io) {
+          io.emit(`notification-${authorId}`, notif);
+          const populatedPost = await HangoutPost.findById(post._id)
+            .populate('author', 'username name avatar')
+            .populate('acceptedBy.user', 'username name avatar');
+          if (populatedPost) {
+            io.emit('hangout-updated', populatedPost);
+          }
+        }
+      }
+    }
+
+    // 9. Delete all OTP records for the user's email
     if (email) {
       await EmailOTP.deleteMany({ email });
     }
 
-    // 9. Delete the User document itself
+    // 10. Delete the User document itself
     await User.findByIdAndDelete(userId);
 
     res.json({ message: 'Account and all associated data successfully deleted' });
@@ -231,19 +371,64 @@ const deleteAccount = async (req, res, next) => {
 
 const getUserProfile = async (req, res, next) => {
   try {
-    const user = await User.findById(req.params.id).select('username name bio avatar createdAt');
+    const user = await User.findById(req.params.id).select(
+      'username name bio avatar location isLocationPublic socialLinks createdAt'
+    );
     if (!user) {
       return res.status(404).json({ message: 'User not found' });
     }
+
+    const isOwner = req.user.id === user._id.toString();
     const savedPlacesCount = await SavedPlace.countDocuments({ user: user._id });
+
+    // Accepted chat requests = Friends
+    const acceptedRequests = await ChatRequest.find({
+      status: 'accepted',
+      $or: [{ sender: user._id }, { receiver: user._id }],
+    })
+      .populate('sender', 'username name avatar')
+      .populate('receiver', 'username name avatar')
+      .sort({ createdAt: -1 });
+
+    const friendsMap = new Map();
+    for (const reqDoc of acceptedRequests) {
+      const friendUser =
+        reqDoc.sender?._id?.toString() === user._id.toString()
+          ? reqDoc.receiver
+          : reqDoc.sender;
+
+      if (friendUser && friendUser._id && !friendsMap.has(friendUser._id.toString())) {
+        friendsMap.set(friendUser._id.toString(), {
+          _id: friendUser._id,
+          username: friendUser.username,
+          name: friendUser.name || '',
+          avatar: friendUser.avatar || '',
+        });
+      }
+    }
+
+    const friends = Array.from(friendsMap.values());
+    const locationVisible = user.isLocationPublic !== false || isOwner;
+
     res.json({
       _id: user._id,
       username: user.username,
       name: user.name || '',
       bio: user.bio || '',
       avatar: user.avatar,
+      location: locationVisible ? user.location || '' : '',
+      isLocationPublic: user.isLocationPublic !== false,
+      socialLinks: user.socialLinks || {
+        instagram: '',
+        github: '',
+        linkedin: '',
+        twitter: '',
+        website: '',
+      },
+      friendsCount: friends.length,
+      friends,
       createdAt: user.createdAt,
-      savedPlacesCount
+      savedPlacesCount,
     });
   } catch (error) {
     next(error);
