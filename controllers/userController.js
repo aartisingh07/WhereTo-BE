@@ -1,5 +1,21 @@
+const cloudinary = require('cloudinary').v2;
 const SavedPlace = require('../models/SavedPlace');
 const User = require('../models/User');
+const EmailOTP = require('../models/EmailOTP');
+const Room = require('../models/Room');
+const Notification = require('../models/Notification');
+const OutingPlan = require('../models/OutingPlan');
+const Message = require('../models/Message');
+const Memory = require('../models/Memory');
+const DirectMessage = require('../models/DirectMessage');
+const ChatRequest = require('../models/ChatRequest');
+const sendEmail = require('../utils/sendEmail');
+
+cloudinary.config({
+  cloud_name: process.env.CLOUDINARY_NAME,
+  api_key: process.env.CLOUDINARY_API_KEY,
+  api_secret: process.env.CLOUDINARY_API_SECRET,
+});
 
 // @desc    Save a place to user's profile
 // @route   POST /api/user/places/save
@@ -68,40 +84,146 @@ const deleteSavedPlace = async (req, res, next) => {
   }
 };
 
-// @desc    Delete user account and all related data
+// @desc    Send OTP to logged-in user's email for account deletion
+// @route   POST /api/user/delete-otp
+// @access  Private
+const sendDeleteAccountOTP = async (req, res, next) => {
+  try {
+    const email = req.user?.email?.toLowerCase();
+    if (!email) {
+      return res.status(400).json({ message: 'No email address associated with this account' });
+    }
+
+    // Clear any prior delete-account OTPs so only the latest code is active
+    await EmailOTP.deleteMany({ email, purpose: 'delete_account' });
+
+    const code = Math.floor(100000 + Math.random() * 900000).toString();
+    await EmailOTP.create({ email, code, purpose: 'delete_account' });
+
+    const htmlBody = `
+      <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; padding: 20px; border: 1px solid #eee; border-radius: 12px; background-color: #111827; color: #fff;">
+        <h2 style="color: #ef4444; text-align: center;">Where To? — Account Deletion</h2>
+        <p>Hello ${req.user.username || ''},</p>
+        <p>You requested to permanently delete your Where To? account and all associated data. Enter the 6-digit verification code below to confirm deletion:</p>
+        <div style="background-color: #1f2937; padding: 15px; text-align: center; border-radius: 8px; font-size: 24px; font-weight: bold; letter-spacing: 4px; color: #f87171; margin: 20px 0; border: 1px solid #374151;">
+          ${code}
+        </div>
+        <p style="color: #9ca3af; font-size: 12px; text-align: center;">This code is valid for 5 minutes. If you did not request account deletion, please ignore this email and secure your account.</p>
+      </div>
+    `;
+
+    const { sent: emailSent, error: emailError } = await sendEmail({
+      to: email,
+      subject: 'Confirm Account Deletion - Where To?',
+      html: htmlBody,
+    });
+
+    if (!emailSent) {
+      await EmailOTP.deleteMany({ email, purpose: 'delete_account' });
+      console.error(`❌ Delete Account OTP email failed for ${email}:`, emailError);
+      return res.status(500).json({
+        message: emailError
+          ? `Failed to send OTP email: ${emailError}`
+          : 'Failed to send OTP email. Check your Gmail App Password (EMAIL_PASS) or BREVO_API_KEY in backend/.env.',
+      });
+    }
+
+    res.json({
+      message: 'Verification code sent to your email.',
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+// @desc    Verify OTP and delete user account and all related data
 // @route   DELETE /api/user
 // @access  Private
 const deleteAccount = async (req, res, next) => {
   try {
     const userId = req.user.id;
+    const email = req.user.email?.toLowerCase();
+    const code = req.body?.code || req.query?.code;
 
-    // 1. Deactivate rooms where the user is the host
-    const Room = require('../models/Room');
-    await Room.updateMany({ host: userId }, { isActive: false });
+    if (!code || !String(code).trim()) {
+      return res.status(400).json({ message: 'Verification code (OTP) is required to delete your account' });
+    }
 
-    // 2. Remove user from all room members
-    await Room.updateMany({ members: userId }, { $pull: { members: userId } });
+    const otpRecord = await EmailOTP.findOne({
+      email,
+      code: String(code).trim(),
+      purpose: 'delete_account',
+    });
 
-    // 3. Delete user's saved places
-    await SavedPlace.deleteMany({ user: userId });
+    if (!otpRecord) {
+      return res.status(400).json({ message: 'Invalid or expired verification code' });
+    }
 
-    // 4. Delete user's notifications
-    const Notification = require('../models/Notification');
-    await Notification.deleteMany({ user: userId });
+    // 1. Delete rooms hosted by the user and remove user references from all other rooms
+    const hostedRooms = await Room.find({ host: userId }).select('_id');
+    const hostedRoomIds = hostedRooms.map((r) => r._id);
 
-    // 5. Update/delete outing plans
-    const OutingPlan = require('../models/OutingPlan');
-    await OutingPlan.deleteMany({ creator: userId });
+    await Room.deleteMany({ host: userId });
+    await Room.updateMany(
+      {
+        $or: [
+          { members: userId },
+          { pastMembers: userId },
+          { 'joinRequests.user': userId },
+        ],
+      },
+      {
+        $pull: {
+          members: userId,
+          pastMembers: userId,
+          joinRequests: { user: userId },
+        },
+      }
+    );
+
+    // 2. Delete room messages sent by user or belonging to deleted hosted rooms
+    const messageFilter = hostedRoomIds.length > 0
+      ? { $or: [{ sender: userId }, { room: { $in: hostedRoomIds } }] }
+      : { sender: userId };
+    await Message.deleteMany(messageFilter);
+
+    // 3. Delete outing plans created by user or tied to deleted hosted rooms, and pull from others
+    const planFilter = hostedRoomIds.length > 0
+      ? { $or: [{ creator: userId }, { roomId: { $in: hostedRoomIds } }] }
+      : { creator: userId };
+    await OutingPlan.deleteMany(planFilter);
     await OutingPlan.updateMany({ members: userId }, { $pull: { members: userId } });
 
-    // 6. Delete user's messages
-    const Message = require('../models/Message');
-    await Message.deleteMany({ sender: userId });
+    // 4. Delete user's saved places
+    await SavedPlace.deleteMany({ user: userId });
 
-    // 7. Delete the User document itself
+    // 5. Delete user's notifications
+    await Notification.deleteMany({ user: userId });
+
+    // 6. Delete user's memories and their Cloudinary assets
+    const memories = await Memory.find({ user: userId }).select('publicId');
+    if (memories.length > 0) {
+      await Promise.allSettled(
+        memories
+          .filter((m) => m.publicId)
+          .map((m) => cloudinary.uploader.destroy(m.publicId))
+      );
+      await Memory.deleteMany({ user: userId });
+    }
+
+    // 7. Delete all direct messages and chat requests involving the user
+    await DirectMessage.deleteMany({ $or: [{ sender: userId }, { receiver: userId }] });
+    await ChatRequest.deleteMany({ $or: [{ sender: userId }, { receiver: userId }] });
+
+    // 8. Delete all OTP records for the user's email
+    if (email) {
+      await EmailOTP.deleteMany({ email });
+    }
+
+    // 9. Delete the User document itself
     await User.findByIdAndDelete(userId);
 
-    res.json({ message: 'Account successfully deleted' });
+    res.json({ message: 'Account and all associated data successfully deleted' });
   } catch (error) {
     next(error);
   }
@@ -128,5 +250,5 @@ const getUserProfile = async (req, res, next) => {
   }
 };
 
-module.exports = { savePlace, getSavedPlaces, deleteSavedPlace, deleteAccount, getUserProfile };
+module.exports = { savePlace, getSavedPlaces, deleteSavedPlace, sendDeleteAccountOTP, deleteAccount, getUserProfile };
 
