@@ -11,6 +11,11 @@ const emailOTPSchema = new mongoose.Schema({
     type: String,
     required: [true, 'OTP code is required'],
   },
+  purpose: {
+    type: String,
+    enum: ['register', 'delete_account'],
+    default: 'register',
+  },
   createdAt: {
     type: Date,
     default: Date.now,

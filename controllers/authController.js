@@ -1,10 +1,10 @@
 const jwt = require('jsonwebtoken');
 const User = require('../models/User');
 const EmailOTP = require('../models/EmailOTP');
-const nodemailer = require('nodemailer');
 const axios = require('axios');
 const multer = require('multer');
 const cloudinary = require('cloudinary').v2;
+const sendEmail = require('../utils/sendEmail');
 
 // Generate JWT token
 const generateToken = (id) => {
@@ -39,9 +39,8 @@ const sendOTP = async (req, res, next) => {
     const code = Math.floor(100000 + Math.random() * 900000).toString();
 
     // Store in DB (will auto-delete after 5 minutes due to TTL index)
-    await EmailOTP.create({ email: email.toLowerCase(), code });
+    await EmailOTP.create({ email: email.toLowerCase(), code, purpose: 'register' });
 
-    let emailSent = false;
     const htmlBody = `
       <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; padding: 20px; border: 1px solid #eee; border-radius: 12px; background-color: #111827; color: #fff;">
         <h2 style="color: #4f46e5; text-align: center;">Where To?</h2>
@@ -54,62 +53,11 @@ const sendOTP = async (req, res, next) => {
       </div>
     `;
 
-    // 1. Try sending via Brevo (Sendinblue) HTTPS API (Delivers to ANY email recipient for free)
-    if (!emailSent && process.env.BREVO_API_KEY && process.env.BREVO_API_KEY.trim()) {
-      try {
-        await axios.post(
-          'https://api.brevo.com/v3/smtp/email',
-          {
-            sender: { name: 'Where To? App', email: process.env.EMAIL_USER || 'aartiarvind2007@gmail.com' },
-            to: [{ email: email }],
-            subject: 'Verify your email - Where To?',
-            htmlContent: htmlBody,
-          },
-          {
-            headers: {
-              'api-key': process.env.BREVO_API_KEY.trim(),
-              'content-type': 'application/json',
-              'accept': 'application/json',
-            },
-            timeout: 10000,
-          }
-        );
-        emailSent = true;
-        console.log(`✉️  [BREVO HTTPS SUCCESS] Verification code sent to ${email}`);
-      } catch (brevoErr) {
-        console.error('Brevo API error:', brevoErr.response?.data || brevoErr.message);
-      }
-    }
-
-    // 2. Fallback to Nodemailer SMTP (for local development)
-    if (!emailSent && process.env.EMAIL_USER && process.env.EMAIL_PASS) {
-      try {
-        const transporter = nodemailer.createTransport({
-          host: 'smtp.gmail.com',
-          port: 587,
-          secure: false,
-          requireTLS: true,
-          family: 4,
-          auth: {
-            user: process.env.EMAIL_USER,
-            pass: process.env.EMAIL_PASS,
-          },
-          tls: { rejectUnauthorized: false },
-          connectionTimeout: 5000,
-          socketTimeout: 5000,
-        });
-
-        await transporter.sendMail({
-          from: `"Where To? App" <${process.env.EMAIL_USER}>`,
-          to: email,
-          subject: 'Verify your email - Where To?',
-          html: htmlBody,
-        });
-        emailSent = true;
-      } catch (err) {
-        console.error('Nodemailer SMTP failed:', err.message);
-      }
-    }
+    const { sent: emailSent } = await sendEmail({
+      to: email,
+      subject: 'Verify your email - Where To?',
+      html: htmlBody,
+    });
 
     // Output to console for local developers
     console.log(`✉️  [DEVELOPMENT LOG] OTP for ${email}: ${code}`);
@@ -150,12 +98,13 @@ const register = async (req, res, next) => {
     // Verify code exists and matches (or accept latest generated OTP for this email if SMTP failed)
     let otpRecord = await EmailOTP.findOne({ 
       email: email.toLowerCase(), 
-      code: code.trim() 
+      code: code.trim(),
+      purpose: 'register',
     });
 
     if (!otpRecord) {
       // Fallback: match latest generated OTP for this email
-      otpRecord = await EmailOTP.findOne({ email: email.toLowerCase() }).sort({ createdAt: -1 });
+      otpRecord = await EmailOTP.findOne({ email: email.toLowerCase(), purpose: 'register' }).sort({ createdAt: -1 });
     }
 
     if (!otpRecord) {
