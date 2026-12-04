@@ -305,16 +305,21 @@ const getMessageHistory = async (req, res, next) => {
   }
 };
 
-// @desc    Send a direct message to connected user
+// @desc    Send a direct message to connected user (with optional map location)
 // @route   POST /api/chats/messages/:otherUserId
 // @access  Private
 const sendDirectMessage = async (req, res, next) => {
   try {
     const { otherUserId } = req.params;
-    const { content } = req.body;
+    const { content, location } = req.body;
 
-    if (!content || !content.trim()) {
-      return res.status(400).json({ message: 'Message content is required' });
+    const cleanContent = (content || '').trim();
+    const hasLocation = Boolean(
+      location && (location.name || location.address || (location.lat != null && location.lng != null))
+    );
+
+    if (!cleanContent && !hasLocation) {
+      return res.status(400).json({ message: 'Message content or location is required' });
     }
 
     // Verify connection is accepted
@@ -330,10 +335,36 @@ const sendDirectMessage = async (req, res, next) => {
       return res.status(403).json({ message: 'You are not connected with this user' });
     }
 
+    let normalizedLocation = undefined;
+    if (hasLocation) {
+      const latNum = location.lat != null && location.lat !== '' ? Number(location.lat) : null;
+      const lngNum = location.lng != null && location.lng !== '' ? Number(location.lng) : null;
+      const hasCoords = Number.isFinite(latNum) && Number.isFinite(lngNum);
+      const locName = (location.name || '').trim();
+      const locAddress = (location.address || '').trim();
+      const queryText = locAddress || locName;
+      const mapsUrl = hasCoords
+        ? `https://www.google.com/maps/search/?api=1&query=${latNum},${lngNum}`
+        : queryText
+          ? `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(queryText)}`
+          : '';
+
+      normalizedLocation = {
+        name: locName,
+        address: locAddress,
+        lat: hasCoords ? latNum : null,
+        lng: hasCoords ? lngNum : null,
+        mapsUrl,
+      };
+    }
+
+    const finalContent = cleanContent || `📍 Shared location: ${normalizedLocation.name || normalizedLocation.address}`;
+
     const message = await DirectMessage.create({
       sender: req.user.id,
       receiver: otherUserId,
-      content: content.trim()
+      content: finalContent,
+      ...(normalizedLocation ? { location: normalizedLocation } : {}),
     });
 
     // Emit socket event to both sender and receiver
@@ -345,6 +376,7 @@ const sendDirectMessage = async (req, res, next) => {
         senderUsername: req.user.username,
         receiver: message.receiver,
         content: message.content,
+        location: message.location,
         isRead: message.isRead,
         createdAt: message.createdAt
       };
@@ -528,6 +560,7 @@ const getChatRelationships = async (req, res, next) => {
 
     const relationships = {};
     for (const reqObj of requests) {
+      if (reqObj.status === 'rejected') continue;
       const otherUserId = reqObj.sender.toString() === req.user.id 
         ? reqObj.receiver.toString() 
         : reqObj.sender.toString();

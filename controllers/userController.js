@@ -9,6 +9,7 @@ const Message = require('../models/Message');
 const Memory = require('../models/Memory');
 const DirectMessage = require('../models/DirectMessage');
 const ChatRequest = require('../models/ChatRequest');
+const HangoutPost = require('../models/HangoutPost');
 const sendEmail = require('../utils/sendEmail');
 
 cloudinary.config({
@@ -215,12 +216,19 @@ const deleteAccount = async (req, res, next) => {
     await DirectMessage.deleteMany({ $or: [{ sender: userId }, { receiver: userId }] });
     await ChatRequest.deleteMany({ $or: [{ sender: userId }, { receiver: userId }] });
 
-    // 8. Delete all OTP records for the user's email
+    // 8. Delete user's hangout posts and remove user from acceptedBy lists
+    await HangoutPost.deleteMany({ author: userId });
+    await HangoutPost.updateMany(
+      { 'acceptedBy.user': userId },
+      { $pull: { acceptedBy: { user: userId } } }
+    );
+
+    // 9. Delete all OTP records for the user's email
     if (email) {
       await EmailOTP.deleteMany({ email });
     }
 
-    // 9. Delete the User document itself
+    // 10. Delete the User document itself
     await User.findByIdAndDelete(userId);
 
     res.json({ message: 'Account and all associated data successfully deleted' });
